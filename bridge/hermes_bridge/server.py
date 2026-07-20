@@ -24,6 +24,26 @@ from .notification import Notification, NotificationQueue, Priority, QuietHours
 log = logging.getLogger(__name__)
 
 
+async def _tts_notify_cue(bridge: "BridgeState", session: "Session", notif: Notification):
+    """Synthesize and stream a short TTS announcement for high-priority notifications."""
+    from .audio import chunk_pcm
+    try:
+        announcement = f"Notification: {notif.title}"
+        log.info("TTS cue: synthesizing '%s'", announcement)
+        pcm = await bridge.tts.synthesize(announcement)
+        if not pcm:
+            return
+        await session.connection.send_text(p.tts_start_out(
+            sample_rate=bridge.cfg.audio.sample_rate,
+        ))
+        for chunk in chunk_pcm(pcm, bridge.cfg.audio.frame_bytes):
+            await session.connection.send_bytes(chunk)
+        await session.connection.send_text(p.tts_stop_out())
+        log.info("TTS cue: delivered %d bytes PCM", len(pcm))
+    except Exception as exc:
+        log.warning("TTS cue failed: %s", exc)
+
+
 class BridgeState:
     """Holds all runtime state, wired at startup."""
 
@@ -121,6 +141,9 @@ def create_app(cfg: BridgeConfig) -> FastAPI:
                     display_type=notif.display_type,
                 ))
                 bridge.notifications.delivered(notif)
+                # High-priority notifications get a TTS audio cue
+                if int(notif.priority) >= 2:
+                    asyncio.create_task(_tts_notify_cue(bridge, session, notif))
             except Exception as exc:
                 log.warning("immediate notify delivery failed: %s", exc)
         return JSONResponse(
@@ -204,7 +227,13 @@ def create_app(cfg: BridgeConfig) -> FastAPI:
                                 await bridge.pipeline.run_turn(audio, session_id, ws)
                             except Exception as exc:
                                 log.error("pipeline error: %s", exc)
-                                code = "stt_failed" if "stt" in str(type(exc).__name__).lower() else "gateway_failed"
+                                type_lower = str(type(exc).__name__).lower()
+                                if "stt" in type_lower:
+                                    code = "stt_failed"
+                                elif "tts" in type_lower:
+                                    code = "tts_failed"
+                                else:
+                                    code = "gateway_failed"
                                 await ws.send_text(p.error_out(code, str(exc)))
                                 await ws.send_text(p.status_out("idle"))
 
