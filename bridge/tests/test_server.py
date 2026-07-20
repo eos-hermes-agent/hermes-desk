@@ -9,6 +9,7 @@ from hermes_bridge.config import BridgeConfig
 from hermes_bridge.stt import STTResult
 from hermes_bridge.gateway import GatewayResponse
 from hermes_bridge.audio import pcm_to_wav
+from hermes_bridge.exceptions import STTError, TTSError, GatewayError
 
 
 # ---------------------------------------------------------------------------
@@ -220,3 +221,84 @@ def test_notify_with_device():
         assert msg["type"] == "notify"
         assert msg["title"] == "Meeting"
         assert msg["level"] == "urgent"
+
+
+# ---------------------------------------------------------------------------
+# Error dispatch — stage-specific exception types
+# ---------------------------------------------------------------------------
+
+class FailingSTT:
+    async def transcribe(self, pcm, sample_rate=16000, language="en"):
+        raise STTError("STT service unavailable")
+    async def aclose(self):
+        pass
+
+
+class FailingTTS:
+    async def synthesize(self, text):
+        raise TTSError("TTS synthesis failed")
+    async def aclose(self):
+        pass
+
+
+class FailingGateway:
+    async def chat(self, session_id, text):
+        raise GatewayError("Gateway timeout")
+    async def aclose(self):
+        pass
+
+
+def _run_turn_and_get_error(app):
+    """Run a full turn on a connected WS and return the error message dict."""
+    client = TestClient(app)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(_hello())
+        ws.receive_text()  # hello
+        ws.receive_text()  # status: idle
+
+        ws.send_text(json.dumps({"type": "listen", "action": "start"}))
+        ws.receive_text()  # status: listening
+        ws.send_bytes(b"\x00" * 3200)
+        ws.send_text(json.dumps({"type": "listen", "action": "stop"}))
+        ws.receive_text()  # status: processing
+
+        # Collect messages until idle
+        messages = []
+        while True:
+            try:
+                msg = ws.receive()
+                if "text" in msg:
+                    parsed = json.loads(msg["text"])
+                    messages.append(parsed)
+                    if parsed.get("type") == "status" and parsed.get("state") == "idle":
+                        break
+            except Exception:
+                break
+
+    errors = [m for m in messages if m.get("type") == "error"]
+    assert len(errors) == 1
+    return errors[0]
+
+
+def test_ws_stt_error_code():
+    app = _make_app()
+    app.state.bridge.stt = FailingSTT()
+    app.state.bridge.pipeline.stt = app.state.bridge.stt
+    err = _run_turn_and_get_error(app)
+    assert err["code"] == "stt_failed"
+
+
+def test_ws_tts_error_code():
+    app = _make_app()
+    app.state.bridge.tts = FailingTTS()
+    app.state.bridge.pipeline.tts = app.state.bridge.tts
+    err = _run_turn_and_get_error(app)
+    assert err["code"] == "tts_failed"
+
+
+def test_ws_gateway_error_code():
+    app = _make_app()
+    app.state.bridge.gateway = FailingGateway()
+    app.state.bridge.pipeline.gateway = app.state.bridge.gateway
+    err = _run_turn_and_get_error(app)
+    assert err["code"] == "gateway_failed"

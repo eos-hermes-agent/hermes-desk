@@ -18,6 +18,7 @@ from .stt import STTClient
 from .tts import TTSClient
 from .gateway import GatewayClient
 from .pipeline import Pipeline
+from .exceptions import STTError, TTSError, GatewayError
 from .session import Session, SessionRegistry
 from .notification import Notification, NotificationQueue, Priority, QuietHours
 
@@ -227,13 +228,14 @@ def create_app(cfg: BridgeConfig) -> FastAPI:
                                 await bridge.pipeline.run_turn(audio, session_id, ws)
                             except Exception as exc:
                                 log.error("pipeline error: %s", exc)
-                                type_lower = str(type(exc).__name__).lower()
-                                if "stt" in type_lower:
+                                if isinstance(exc, STTError):
                                     code = "stt_failed"
-                                elif "tts" in type_lower:
+                                elif isinstance(exc, TTSError):
                                     code = "tts_failed"
-                                else:
+                                elif isinstance(exc, GatewayError):
                                     code = "gateway_failed"
+                                else:
+                                    code = "pipeline_error"
                                 await ws.send_text(p.error_out(code, str(exc)))
                                 await ws.send_text(p.status_out("idle"))
 

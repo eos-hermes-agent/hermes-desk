@@ -9,7 +9,10 @@ import logging
 import time
 from typing import Protocol
 
+import httpx
+
 from .config import AudioConfig
+from .exceptions import STTError, TTSError, GatewayError
 from .stt import STTClient
 from .tts import TTSClient
 from .gateway import GatewayClient
@@ -62,7 +65,10 @@ class Pipeline:
         # 1. STT
         log.info("STT: transcribing %d bytes PCM", len(pcm_data))
         t_stt = time.perf_counter()
-        stt_result = await self.stt.transcribe(pcm_data, sample_rate=self.audio_cfg.sample_rate)
+        try:
+            stt_result = await self.stt.transcribe(pcm_data, sample_rate=self.audio_cfg.sample_rate)
+        except httpx.HTTPError as exc:
+            raise STTError(f"STT request failed: {exc}", cause=exc) from exc
         transcript = stt_result.text.strip()
         stt_ms = (time.perf_counter() - t_stt) * 1000
         log.info("STT result: %s", transcript[:100])
@@ -78,7 +84,10 @@ class Pipeline:
         # 2. Gateway
         log.info("gateway: sending to Hermes")
         t_gw = time.perf_counter()
-        reply = await self.gateway.chat(session_id, transcript)
+        try:
+            reply = await self.gateway.chat(session_id, transcript)
+        except httpx.HTTPError as exc:
+            raise GatewayError(f"Gateway request failed: {exc}", cause=exc) from exc
         reply_text = reply.text.strip()
         gw_ms = (time.perf_counter() - t_gw) * 1000
         log.info("gateway reply: %s", reply_text[:100])
@@ -93,7 +102,10 @@ class Pipeline:
         # 3. TTS
         log.info("TTS: synthesizing %d chars", len(reply_text))
         t_tts = time.perf_counter()
-        pcm_audio = await self.tts.synthesize(reply_text)
+        try:
+            pcm_audio = await self.tts.synthesize(reply_text)
+        except httpx.HTTPError as exc:
+            raise TTSError(f"TTS request failed: {exc}", cause=exc) from exc
         tts_ms = (time.perf_counter() - t_tts) * 1000
         log.info("TTS: got %d bytes PCM", len(pcm_audio))
         log.info("LATENCY stage=tts elapsed_ms=%.1f", tts_ms)

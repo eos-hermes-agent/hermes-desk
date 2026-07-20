@@ -10,6 +10,7 @@ from hermes_bridge.tts import TTSClient
 from hermes_bridge.gateway import GatewayClient, GatewayResponse
 from hermes_bridge.config import AudioConfig
 from hermes_bridge.audio import pcm_to_wav
+from hermes_bridge.exceptions import STTError, TTSError, GatewayError
 
 
 class MockTransport(httpx.AsyncBaseTransport):
@@ -145,6 +146,104 @@ async def test_abort():
     result = await pipeline.run_turn(b"\x00" * 3200, "test-session", writer)
     # Abort only affects TTS playback, not the rest of the pipeline
     assert result == "a long response here"
+
+    await stt.aclose()
+    await tts.aclose()
+    await gw.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stt_failure_raises_stt_error():
+    """STT httpx error is wrapped as STTError."""
+    async def stt_handler(request):
+        return httpx.Response(500, text="internal error")
+
+    pcm_response = pcm_to_wav(b"\x00" * 640, sample_rate=16000)
+
+    async def tts_handler(request):
+        return httpx.Response(200, content=pcm_response)
+
+    async def gw_handler(request):
+        return httpx.Response(200, json={
+            "model": "hermes",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        })
+
+    stt = STTClient("http://test-stt/v1", api_key="test")
+    stt._client = _mock_client("http://test-stt/v1", stt_handler)
+    tts = TTSClient("http://test-tts/v1", api_key="test")
+    tts._client = _mock_client("http://test-tts/v1", tts_handler)
+    gw = GatewayClient("http://test-gw", api_key="test")
+    gw._client = _mock_client("http://test-gw", gw_handler)
+
+    pipeline = Pipeline(stt, tts, gw, AudioConfig())
+    writer = FakeWriter()
+
+    with pytest.raises(STTError, match="STT request failed"):
+        await pipeline.run_turn(b"\x00" * 3200, "test-session", writer)
+
+    await stt.aclose()
+    await tts.aclose()
+    await gw.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gateway_failure_raises_gateway_error():
+    """Gateway httpx error is wrapped as GatewayError."""
+    async def stt_handler(request):
+        return httpx.Response(200, json={"text": "hello"})
+
+    async def tts_handler(request):
+        return httpx.Response(200, content=b"\x00" * 640)
+
+    async def gw_handler(request):
+        return httpx.Response(502, text="bad gateway")
+
+    stt = STTClient("http://test-stt/v1", api_key="test")
+    stt._client = _mock_client("http://test-stt/v1", stt_handler)
+    tts = TTSClient("http://test-tts/v1", api_key="test")
+    tts._client = _mock_client("http://test-tts/v1", tts_handler)
+    gw = GatewayClient("http://test-gw", api_key="test")
+    gw._client = _mock_client("http://test-gw", gw_handler)
+
+    pipeline = Pipeline(stt, tts, gw, AudioConfig())
+    writer = FakeWriter()
+
+    with pytest.raises(GatewayError, match="Gateway request failed"):
+        await pipeline.run_turn(b"\x00" * 3200, "test-session", writer)
+
+    await stt.aclose()
+    await tts.aclose()
+    await gw.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tts_failure_raises_tts_error():
+    """TTS httpx error is wrapped as TTSError."""
+    async def stt_handler(request):
+        return httpx.Response(200, json={"text": "hello"})
+
+    async def tts_handler(request):
+        return httpx.Response(500, text="synthesis failed")
+
+    async def gw_handler(request):
+        return httpx.Response(200, json={
+            "model": "hermes",
+            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+        })
+
+    stt = STTClient("http://test-stt/v1", api_key="test")
+    stt._client = _mock_client("http://test-stt/v1", stt_handler)
+    tts = TTSClient("http://test-tts/v1", api_key="test")
+    tts._client = _mock_client("http://test-tts/v1", tts_handler)
+    gw = GatewayClient("http://test-gw", api_key="test")
+    gw._client = _mock_client("http://test-gw", gw_handler)
+
+    pipeline = Pipeline(stt, tts, gw, AudioConfig())
+    writer = FakeWriter()
+
+    with pytest.raises(TTSError, match="TTS request failed"):
+        await pipeline.run_turn(b"\x00" * 3200, "test-session", writer)
 
     await stt.aclose()
     await tts.aclose()
