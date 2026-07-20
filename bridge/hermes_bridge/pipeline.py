@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Protocol
 
 from .config import AudioConfig
@@ -56,12 +57,16 @@ class Pipeline:
         from . import protocol as p
 
         self.reset()
+        t_start = time.perf_counter()
 
         # 1. STT
         log.info("STT: transcribing %d bytes PCM", len(pcm_data))
+        t_stt = time.perf_counter()
         stt_result = await self.stt.transcribe(pcm_data, sample_rate=self.audio_cfg.sample_rate)
         transcript = stt_result.text.strip()
+        stt_ms = (time.perf_counter() - t_stt) * 1000
         log.info("STT result: %s", transcript[:100])
+        log.info("LATENCY stage=stt elapsed_ms=%.1f", stt_ms)
 
         if not transcript:
             await writer.send_text(p.stt_out("", is_final=True))
@@ -72,9 +77,12 @@ class Pipeline:
 
         # 2. Gateway
         log.info("gateway: sending to Hermes")
+        t_gw = time.perf_counter()
         reply = await self.gateway.chat(session_id, transcript)
         reply_text = reply.text.strip()
+        gw_ms = (time.perf_counter() - t_gw) * 1000
         log.info("gateway reply: %s", reply_text[:100])
+        log.info("LATENCY stage=gateway elapsed_ms=%.1f", gw_ms)
 
         if not reply_text:
             await writer.send_text(p.status_out("idle"))
@@ -84,8 +92,11 @@ class Pipeline:
 
         # 3. TTS
         log.info("TTS: synthesizing %d chars", len(reply_text))
+        t_tts = time.perf_counter()
         pcm_audio = await self.tts.synthesize(reply_text)
+        tts_ms = (time.perf_counter() - t_tts) * 1000
         log.info("TTS: got %d bytes PCM", len(pcm_audio))
+        log.info("LATENCY stage=tts elapsed_ms=%.1f", tts_ms)
 
         # 4. Stream PCM back
         await writer.send_text(p.tts_start_out(sample_rate=self.audio_cfg.sample_rate))
@@ -98,5 +109,9 @@ class Pipeline:
 
         await writer.send_text(p.tts_stop_out())
         await writer.send_text(p.status_out("idle"))
+
+        e2e_ms = (time.perf_counter() - t_start) * 1000
+        log.info("LATENCY stage=e2e elapsed_ms=%.1f stt_ms=%.1f gateway_ms=%.1f tts_ms=%.1f",
+                 e2e_ms, stt_ms, gw_ms, tts_ms)
 
         return reply_text
